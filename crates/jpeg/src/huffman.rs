@@ -75,10 +75,15 @@ impl Huffman {
 }
 
 /// Huffman bit reader (F.2.2.5).
+///
+/// The buffer holds the next `n` bits of the stream at its top: the entropy-coded bytes up to
+/// the next marker (`FF 00` read as `FF`), then zeros. The bits a read returns depend only on
+/// that stream, not on how much of it is buffered; a refill stops at a marker, so the buffered
+/// bytes never pass one and `pos` is where an unbuffered reader would be after them.
 pub(super) struct Bits<'a> {
     pub(super) d: &'a [u8],
     pub(super) pos: usize,
-    pub(super) acc: u32,
+    pub(super) acc: u64,
     pub(super) n: u32,
     /// How many of the `n` buffered bits (always the last ones) are zero padding supplied at
     /// a marker or the end of the data, not real entropy-coded bits.
@@ -92,8 +97,26 @@ impl<'a> Bits<'a> {
         Bits { d, pos: 0, acc: 0, n: 0, pad: 0, exhausted: false }
     }
 
+    /// Buffers at least 57 bits.
     pub(super) fn fill(&mut self) {
-        while self.n <= 24 {
+        // Whole bytes free in the buffer.
+        let free = ((64 - self.n) / 8) as usize;
+        // The common case: that many bytes with no `FF` among them, read at once.
+        if self.pad == 0
+            && free > 0
+            && let Some(chunk) = self.d.get(self.pos..self.pos + 8)
+            && let Ok(word) = <[u8; 8]>::try_from(chunk)
+            && !word[..free].contains(&0xFF)
+        {
+            let word = u64::from_be_bytes(word);
+            let bits = 8 * free as u32;
+            // `free` ≥ 1: the buffer holds at most 56 bits when this is called.
+            self.acc |= (word >> (64 - bits)) << (64 - bits - self.n);
+            self.n += bits;
+            self.pos += free;
+            return;
+        }
+        while self.n <= 56 {
             let v = match next_byte(self.d, &mut self.pos) {
                 Some(v) => v,
                 None => {
@@ -101,7 +124,7 @@ impl<'a> Bits<'a> {
                     0
                 }
             };
-            self.acc |= u32::from(v) << (24 - self.n);
+            self.acc |= u64::from(v) << (56 - self.n);
             self.n += 8;
         }
     }
@@ -129,7 +152,7 @@ impl<'a> Bits<'a> {
         if self.n < n {
             self.fill();
         }
-        self.acc >> (32 - n)
+        (self.acc >> (64 - n)) as u32
     }
 
     /// The next `n` (≤ 16) bits.
@@ -143,7 +166,7 @@ impl<'a> Bits<'a> {
         if n > self.n.saturating_sub(self.pad) {
             self.exhausted = true;
         }
-        let v = self.acc >> (32 - n);
+        let v = (self.acc >> (64 - n)) as u32;
         self.acc <<= n;
         self.n -= n;
         self.pad = self.pad.min(self.n);
@@ -178,6 +201,10 @@ pub(super) struct HuffmanScan<'a> {
     pub(super) bits: Bits<'a>,
     pub(super) tables: Vec<(&'a Huffman, &'a Huffman)>,
     pub(super) pred: [i32; 4],
+    /// The zigzag index of the last coefficient the last block wrote (0 when only DC). A coded
+    /// AC coefficient is never zero (`EXTEND` of a non-zero size), so in a block that was zero
+    /// before, every coefficient past it is zero.
+    pub(super) last: usize,
 }
 
 impl ScanDecoder for HuffmanScan<'_> {
@@ -196,6 +223,7 @@ impl ScanDecoder for HuffmanScan<'_> {
         let diff = extend(self.bits.get(t), t);
         *pred = pred.wrapping_add(diff);
         blk[0] = *pred;
+        self.last = 0;
         let mut k = 1;
         while k < 64 {
             let rs = ac.decode(&mut self.bits)?;
@@ -210,6 +238,7 @@ impl ScanDecoder for HuffmanScan<'_> {
             k += r;
             let slot = blk.get_mut(k).ok_or_else(|| err("AC coefficient past the end of the block"))?;
             *slot = extend(self.bits.get(s), s);
+            self.last = k;
             k += 1;
         }
         if self.bits.exhausted {
