@@ -1,0 +1,51 @@
+# Fork only (arosl/craft-libs): keeps `main` a mirror of storytold/craft-libs main and merges it
+# into `parallaxcraft`, the branch ParallaxCraft builds every craft-* crate from (upstream main plus
+# our changes). Merged, never rebased: revs that ParallaxCraft pins stay reachable.
+# A conflict fails the run (GitHub mails the owner) and changes nothing; resolve it by hand on
+# `parallaxcraft`. The change branches for later pull requests (jpeg-decode-speed,
+# atomic-native-ops) are not touched.
+# Needs the secret UPSTREAM_SYNC_TOKEN: a fine-grained token for this repository with Contents and
+# Workflows write (GITHUB_TOKEN may not push upstream's changes to workflow files).
+name: Track upstream
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: track-upstream
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: parallaxcraft
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+
+      - name: Mirror upstream main to main (fast-forward only)
+        run: |
+          git remote add upstream https://github.com/storytold/craft-libs.git
+          git fetch --no-tags upstream main
+          git push origin refs/remotes/upstream/main:refs/heads/main
+
+      - name: Merge upstream main into parallaxcraft
+        run: |
+          git config user.name "parallaxcraft tracker"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "parallaxcraft already holds upstream main"
+            exit 0
+          fi
+          if ! git merge --no-ff -m "Merge storytold/craft-libs main into parallaxcraft" upstream/main; then
+            git diff --name-only --diff-filter=U | sed 's/^/::error::merge conflict: /'
+            git merge --abort
+            exit 1
+          fi
+          git push origin HEAD:refs/heads/parallaxcraft
+          echo "parallaxcraft is now $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
