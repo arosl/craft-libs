@@ -4,6 +4,16 @@ All crates share the workspace version. See [the versioning policy](docs/version
 
 ## Unreleased
 
+### craft-atomic: native storage steps on open folders
+
+- New `native` module with the steps a crash-safe store makes one at a time, on open file and folder handles:
+  `publish_no_replace` (a file or a folder takes its final name in one step that fails when the name exists),
+  `sync` and `sync_dir` (every failed flush is returned), `try_lock_exclusive` (a single-instance lock that ends with
+  its process), `identity` and `stored_identity` (volume, file id and creation time), `file_system` (local, network or
+  unknown, from what the system reports) and `allocate` (real storage, not a sparse length), with `observe` for fault
+  injection in tests. Linux, Android, FreeBSD, Apple systems and Windows; other Unix systems get `Unsupported`. New
+  dependencies: `io-lifetimes` (Unix, Windows), `winx` and `winsafe` (Windows). Nothing existing changes.
+
 ### craft-win32: displays and their colour profiles
 
 - `display::displays()` lists the displays attached to the desktop, the primary one first, with their device name,

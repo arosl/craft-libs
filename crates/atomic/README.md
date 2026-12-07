@@ -191,6 +191,37 @@ Use `atomic_write_with_custom` for streaming replacements, or `write_new_custom`
 `write_new_with_custom` for exclusive creation. The free `atomic_write_custom` and
 `write_new_custom` functions select the default document policy.
 
+### Native Steps on Open Folders (`native`)
+
+An app that keeps its own crash-safe store (a content store, a project folder with one writer)
+needs the steps one at a time rather than a whole save. `craft_atomic::native` gives them on open
+handles (a `std` or `cap-std` file or folder), with names that are one path component, so a step
+cannot leave its folder:
+
+| Step | Linux | Apple | FreeBSD, Android | Windows |
+| --- | --- | --- | --- | --- |
+| `publish_no_replace`: a file or a folder takes its final name, or fails with `Exists` | `renameat2(RENAME_NOREPLACE)` | `renameatx_np(RENAME_EXCL)` | `linkat` (file); `mkdirat` then `renameat` onto that empty folder (folder) | `MoveFileW` with no flags, retried like a rename |
+| `sync`, `sync_dir`: flush a file's data or a folder's entries; every failure is returned | `fsync` | `F_FULLFSYNC`, `fsync` where refused | `fsync` | `FlushFileBuffers` on a handle with write access |
+| `try_lock_exclusive`: the single-instance lock, gone when the holder ends | `File::try_lock` | same | same | same |
+| `identity`, `stored_identity`: volume and file id (and creation time) | `fstat` | `fstat` | `fstat` | `GetFileInformationByHandle` |
+| `file_system`: local, network or unknown, from what the system reports | `fstatfs` magic | `fstatfs` type and `MNT_LOCAL` | same | drive type and volume file-system name |
+| `allocate`: real storage, not a sparse length | `fallocate` | incompressible bytes written | same | same |
+
+```rust
+use std::fs::File;
+use craft_atomic::native::{publish_no_replace, sync, sync_dir, PublishError};
+
+fn publish(staging: &File, store: &File, object: &File) -> Result<(), PublishError> {
+    sync(object).map_err(PublishError::Io)?;
+    publish_no_replace(staging, "object.tmp", store, "object")?;
+    sync_dir(store).map_err(PublishError::Io)
+}
+```
+
+`native::observe` lets a test see each step before it runs on its thread and fail it, or end the
+process there, to test what a store finds after a crash at that step. Other Unix systems get
+`Unsupported` from each step; WebAssembly has no `native` module.
+
 ## Guarantees & Doctrines
 
 - **Zero App Code**: Zero dependencies on application crates.

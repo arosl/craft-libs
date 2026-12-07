@@ -1920,6 +1920,9 @@ fn is_cross_device(e: &io::Error) -> bool {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_vendor = "apple"))]
 mod anchored;
 
+#[cfg(any(unix, windows))]
+pub mod native;
+
 #[cfg(test)]
 mod tests;
 
