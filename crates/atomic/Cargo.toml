@@ -11,17 +11,26 @@ description = "Crash-safe atomic file writing and replacement for the Craft suit
 [lints]
 workspace = true
 
+# File-like handles (a `std` or `cap-std` file or folder) for the `native` steps.
+[target.'cfg(any(unix, windows))'.dependencies]
+io-lifetimes = { version = "3.0", default-features = false }
+
 # Plain fsync where F_FULLFSYNC is refused, and the replaced file's extended attributes (`fs`), with
 # explicit size queries (`fgetxattr_query`).
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 
-# The checked write's steps through the open folder (`openat`, `renameat`, `fstat`), and on Linux the
-# replaced file's POSIX access ACL (`fs`).
+# The checked write's steps through the open folder (`openat`, `renameat`, `fstat`), on Linux the
+# replaced file's POSIX access ACL (`fs`), and the `native` steps (`renameat_with`, `linkat`,
+# `fstatfs`, `fallocate`).
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 
 # The volume serial number, file index and link count of an open file (`GetFileInformationByHandle`).
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+# The `native` steps: the final path of a handle and a handle opened again with write access
+# (`winx`), `MoveFileW` with no replacement and the volume queries (`winsafe`).
+winx = "0.36"
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
