@@ -11,18 +11,43 @@ pub(super) struct Huffman {
     pub(super) valptr: [i32; 17],
     pub(super) mincode: [i32; 17],
     pub(super) values: Vec<u8>,
-    /// For each value of the next [`LOOKAHEAD`] bits: `length << 8 | value` of the code they
-    /// begin with, or 0 when it is longer (or not a code). Built from the procedure of
+    /// For each value of the next [`LOOKAHEAD`] bits, the code they begin with, or 0 when it is
+    /// longer (or not a code): its length (bits 0–3) and value (bits 8–15). When the value's low
+    /// four bits `s` (a difference category, or an AC coefficient's size) are not zero and the code
+    /// and the `s` bits after it fit in the lookahead, also their total length (bits 4–7) and
+    /// `EXTEND` of those `s` bits (bits 16–31, signed). Built from the procedure of
     /// [`Huffman::decode`] itself, so both give the same symbol.
-    pub(super) fast: Vec<u16>,
+    fast: Box<[u32; 1 << LOOKAHEAD]>,
 }
 
-/// Bits [`Huffman::fast`] resolves at once; nearly every code in real tables is this short.
-const LOOKAHEAD: u32 = 9;
+/// Bits [`Huffman::fast`] resolves at once; nearly every code in real tables is this short, and
+/// most AC coefficients fit in it with their code.
+const LOOKAHEAD: u32 = 10;
+
+/// An entry of [`Huffman::fast`]: the code's length in bits (0 when the lookahead does not
+/// resolve it), its value, and for a code with its extra bits in the lookahead their total length
+/// (else 0) and value.
+#[derive(Clone, Copy)]
+struct Fast(u32);
+
+impl Fast {
+    fn code_len(self) -> u32 {
+        self.0 & 15
+    }
+    fn total_len(self) -> u32 {
+        (self.0 >> 4) & 15
+    }
+    fn symbol(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+    fn value(self) -> i32 {
+        i32::from((self.0 >> 16) as u16 as i16)
+    }
+}
 
 impl Huffman {
     pub(super) fn new(counts: &[u8], values: &[u8]) -> Result<Self, Error> {
-        let mut h = Huffman { maxcode: [-1; 17], valptr: [0; 17], mincode: [0; 17], values: values.to_vec(), fast: Vec::new() };
+        let mut h = Huffman { maxcode: [-1; 17], valptr: [0; 17], mincode: [0; 17], values: values.to_vec(), fast: Box::new([0; 1 << LOOKAHEAD]) };
         let mut code: i32 = 0;
         let mut k: i32 = 0;
         for (l, &n) in (1..=16usize).zip(counts) {
@@ -39,61 +64,129 @@ impl Huffman {
             }
             code <<= 1;
         }
-        h.fast = (0..1u32 << LOOKAHEAD)
-            .map(|bits| {
-                let mut code: i32 = 0;
-                for l in 1..=LOOKAHEAD as usize {
-                    code = (code << 1) | ((bits >> (LOOKAHEAD as usize - l)) & 1) as i32;
-                    if code <= h.maxcode[l] {
-                        let value = usize::try_from(h.valptr[l] + code - h.mincode[l]).ok().and_then(|i| h.values.get(i));
-                        return value.map_or(0, |&v| (l as u16) << 8 | u16::from(v));
+        // The codes are canonical (F.2.2.3): the codes of one length are consecutive and each
+        // length's first code follows the last shorter one. So the next LOOKAHEAD bits begin with
+        // the code of length l ≤ LOOKAHEAD exactly when they lie in its range below, which is
+        // what `decode_long` finds; bits beginning with no such code keep entry 0.
+        for l in 1..=LOOKAHEAD {
+            let at = l as usize;
+            let (Ok(first), Ok(last)) = (u32::try_from(h.mincode[at]), u32::try_from(h.maxcode[at])) else {
+                continue;
+            };
+            let room = LOOKAHEAD - l;
+            for code in first..=last {
+                let index = usize::try_from(h.valptr[at] + (code - first) as i32).ok();
+                let (Some(&v), Some(range)) =
+                    (index.and_then(|i| h.values.get(i)), h.fast.get_mut((code << room) as usize..((code + 1) << room) as usize))
+                else {
+                    continue;
+                };
+                let s = u32::from(v & 15);
+                for (bits, e) in (0u32..).zip(range) {
+                    *e = l | u32::from(v) << 8;
+                    if s > 0 && s <= room {
+                        let extra = bits >> (room - s);
+                        *e |= (l + s) << 4 | u32::from(extend(extra, s) as i16 as u16) << 16;
                     }
                 }
-                0
-            })
-            .collect();
+            }
+        }
         Ok(h)
     }
 
+    /// The [`Huffman::fast`] entry of the next bits, which must hold at least [`LOOKAHEAD`].
+    #[inline(always)]
+    fn lookup(&self, bits: &Bits) -> Fast {
+        Fast(self.fast[(bits.acc >> (64 - LOOKAHEAD)) as usize])
+    }
+
+    #[inline(always)]
     pub(super) fn decode(&self, bits: &mut Bits) -> Result<u8, Error> {
-        if let Some(&e) = self.fast.get(bits.peek(LOOKAHEAD) as usize)
-            && e != 0
-        {
-            bits.get(u32::from(e >> 8));
-            return Ok(e as u8);
+        bits.ensure(16);
+        let e = self.lookup(bits);
+        if e.code_len() != 0 {
+            bits.consume(e.code_len());
+            return Ok(e.symbol());
         }
-        let mut code: i32 = 0;
-        for l in 1..=16 {
-            code = (code << 1) | bits.bit() as i32;
-            if code <= self.maxcode[l] {
-                let idx = self.valptr[l] + code - self.mincode[l];
-                return usize::try_from(idx).ok().and_then(|i| self.values.get(i)).copied().ok_or_else(|| err("bad Huffman code"));
+        let (symbol, after) = self.decode_long(*bits);
+        *bits = after;
+        symbol
+    }
+
+    /// The next code the lookahead did not resolve, from the next 16 bits (which `bits` holds),
+    /// code length by code length, as F.2.2.3 reads it a bit at a time: on a bad code the 16 bits
+    /// are consumed. The reader is passed by value, so that the caller's stays in registers.
+    #[cold]
+    #[inline(never)]
+    fn decode_long<'a>(&self, mut bits: Bits<'a>) -> (Result<u8, Error>, Bits<'a>) {
+        for l in 1..=16u32 {
+            let code = (bits.acc >> (64 - l)) as i32;
+            if code <= self.maxcode[l as usize] {
+                bits.consume(l);
+                let idx = self.valptr[l as usize] + code - self.mincode[l as usize];
+                let symbol = usize::try_from(idx).ok().and_then(|i| self.values.get(i)).copied().ok_or_else(|| err("bad Huffman code"));
+                return (symbol, bits);
             }
         }
-        Err(err("bad Huffman code"))
+        bits.consume(16);
+        (Err(err("bad Huffman code")), bits)
     }
 }
 
 /// Huffman bit reader (F.2.2.5).
+#[derive(Clone, Copy)]
 pub(super) struct Bits<'a> {
     pub(super) d: &'a [u8],
     pub(super) pos: usize,
-    pub(super) acc: u32,
-    pub(super) n: u32,
+    /// The `n` buffered bits, first bit in the top bit; the bits below them are zero.
+    acc: u64,
+    n: u32,
     /// How many of the `n` buffered bits (always the last ones) are zero padding supplied at
-    /// a marker or the end of the data, not real entropy-coded bits.
-    pub(super) pad: u32,
-    /// Set once a read consumed padding: the scan's data ended before the scan did.
-    pub(super) exhausted: bool,
+    /// a marker or the end of the data, not real entropy-coded bits. Once a read consumed padding
+    /// it is more than `n`: see [`Bits::exhausted`].
+    pad: u32,
+}
+
+/// Whether any of the eight bytes of `v` is `FF` (a marker or a stuffed byte follows it).
+#[inline(always)]
+fn has_ff(v: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let z = !v;
+    (z.wrapping_sub(ONES) & !z & (ONES << 7)) != 0
 }
 
 impl<'a> Bits<'a> {
     pub(super) fn new(d: &'a [u8]) -> Self {
-        Bits { d, pos: 0, acc: 0, n: 0, pad: 0, exhausted: false }
+        Self::at(d, 0)
     }
 
-    pub(super) fn fill(&mut self) {
-        while self.n <= 24 {
+    /// Reading `d` from byte `pos` on.
+    pub(super) fn at(d: &'a [u8], pos: usize) -> Self {
+        Bits { d, pos, acc: 0, n: 0, pad: 0 }
+    }
+
+    /// At least 56 bits buffered: whole bytes from the data, then zeros at a marker or the end.
+    #[inline(always)]
+    fn fill(&mut self) {
+        // Eight bytes with no `FF` among them are all data: take as many as fit.
+        if let Some(&chunk) = self.d.get(self.pos..).and_then(|r| r.first_chunk::<8>()) {
+            let v = u64::from_be_bytes(chunk);
+            if !has_ff(v) && self.n <= 56 {
+                let take = (63 - self.n) / 8;
+                self.acc |= (v >> (64 - 8 * take)) << (64 - self.n - 8 * take);
+                self.pos += take as usize;
+                self.n += 8 * take;
+                return;
+            }
+        }
+        *self = self.fill_bytes();
+    }
+
+    /// [`Bits::fill`] a byte at a time, by value (see [`Huffman::decode_long`]).
+    #[cold]
+    #[inline(never)]
+    fn fill_bytes(mut self) -> Self {
+        while self.n <= 56 {
             let v = match next_byte(self.d, &mut self.pos) {
                 Some(v) => v,
                 None => {
@@ -101,13 +194,30 @@ impl<'a> Bits<'a> {
                     0
                 }
             };
-            self.acc |= u32::from(v) << (24 - self.n);
+            self.acc |= u64::from(v) << (56 - self.n);
             self.n += 8;
+        }
+        self
+    }
+
+    /// At least `k` (≤ 56) bits buffered.
+    #[inline(always)]
+    pub(super) fn ensure(&mut self, k: u32) {
+        if self.n < k {
+            self.fill();
         }
     }
 
-    pub(super) fn bit(&mut self) -> u32 {
-        self.get(1)
+    /// Drops the next `k` buffered bits.
+    #[inline(always)]
+    fn consume(&mut self, k: u32) {
+        self.acc <<= k;
+        self.n -= k;
+    }
+
+    /// Set once a read consumed padding: the scan's data ended before the scan did.
+    pub(super) fn exhausted(&self) -> bool {
+        self.n < self.pad
     }
 
     /// Whether whole bytes of entropy-coded data are left before the next marker: more than the
@@ -124,29 +234,15 @@ impl<'a> Bits<'a> {
         self.d.get(p).is_some_and(|&v| p == self.pos || v == 0x00)
     }
 
-    /// The next `n` (≤ 16) bits, left in place.
-    pub(super) fn peek(&mut self, n: u32) -> u32 {
-        if self.n < n {
-            self.fill();
-        }
-        self.acc >> (32 - n)
-    }
-
     /// The next `n` (≤ 16) bits.
+    #[inline(always)]
     pub(super) fn get(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
-        if self.n < n {
-            self.fill();
-        }
-        if n > self.n.saturating_sub(self.pad) {
-            self.exhausted = true;
-        }
-        let v = self.acc >> (32 - n);
-        self.acc <<= n;
-        self.n -= n;
-        self.pad = self.pad.min(self.n);
+        self.ensure(n);
+        let v = (self.acc >> (64 - n)) as u32;
+        self.consume(n);
         v
     }
 
@@ -157,7 +253,6 @@ impl<'a> Bits<'a> {
         self.acc = 0;
         self.n = 0;
         self.pad = 0;
-        self.exhausted = false;
     }
 }
 
@@ -178,11 +273,19 @@ pub(super) struct HuffmanScan<'a> {
     pub(super) bits: Bits<'a>,
     pub(super) tables: Vec<(&'a Huffman, &'a Huffman)>,
     pub(super) pred: [i32; 4],
-    /// The zigzag index of the last coefficient the last block wrote (0 when only DC). A coded
-    /// AC coefficient is never zero (`EXTEND` of a non-zero size), so in a block that was zero
-    /// before, every coefficient past it is zero. A block whose DC code fails leaves it as it was:
-    /// that block is all zero, which reconstructs the same whatever `last` says.
-    pub(super) last: usize,
+    /// The zigzag indices of the AC coefficients the last block wrote, in order: the first
+    /// `written` of them. A coded AC coefficient is never zero (`EXTEND` of a non-zero size), so
+    /// in a block that was zero before, these are its non-zero AC coefficients, also when its
+    /// decoding failed part way.
+    pub(super) ac: [u8; 64],
+    pub(super) written: usize,
+}
+
+impl HuffmanScan<'_> {
+    /// [`HuffmanScan::ac`] of the last block.
+    pub(super) fn written(&self) -> &[u8] {
+        self.ac.get(..self.written).unwrap_or_default()
+    }
 }
 
 impl ScanDecoder for HuffmanScan<'_> {
@@ -194,36 +297,104 @@ impl ScanDecoder for HuffmanScan<'_> {
     fn block(&mut self, sc: usize, blk: &mut [i32; 64]) -> Result<(), Error> {
         let &(dc, ac) = self.tables.get(sc).ok_or_else(|| err("bad scan component"))?;
         let pred = self.pred.get_mut(sc).ok_or_else(|| err("bad scan component"))?;
-        let t = u32::from(dc.decode(&mut self.bits)?);
+        // The reader in registers while the block decodes, back in `self` whatever the result.
+        let mut bits = self.bits;
+        let result = sequential_block(&mut bits, dc, ac, pred, (&mut self.ac, &mut self.written), blk);
+        self.bits = bits;
+        result
+    }
+}
+
+/// [`HuffmanScan::block`] with its state apart: the reader `bits`, the scan component's tables
+/// and DC predictor, and [`HuffmanScan::ac`] with its count, which are set also on an error.
+#[inline(always)]
+fn sequential_block(
+    bits: &mut Bits,
+    dc: &Huffman,
+    ac: &Huffman,
+    pred: &mut i32,
+    (written, count): (&mut [u8; 64], &mut usize),
+    blk: &mut [i32; 64],
+) -> Result<(), Error> {
+    let mut n = 0;
+    let result = sequential_coefficients(bits, dc, ac, pred, written, &mut n, blk);
+    *count = n;
+    result
+}
+
+/// The coefficients of [`sequential_block`]; the zigzag indices of the AC ones go to `written`,
+/// `n` of them.
+#[inline(always)]
+fn sequential_coefficients(
+    bits: &mut Bits,
+    dc: &Huffman,
+    ac: &Huffman,
+    pred: &mut i32,
+    written: &mut [u8; 64],
+    n: &mut usize,
+    blk: &mut [i32; 64],
+) -> Result<(), Error> {
+    // A code and its extra bits are at most 16 + 15 bits.
+    bits.ensure(31);
+    let e = dc.lookup(bits);
+    let diff = if e.total_len() != 0 && e.symbol() <= 15 {
+        bits.consume(e.total_len());
+        e.value()
+    } else {
+        let t = u32::from(dc.decode(bits)?);
         if t > 15 {
             return Err(err("bad DC difference category"));
         }
-        let diff = extend(self.bits.get(t), t);
-        *pred = pred.wrapping_add(diff);
-        blk[0] = *pred;
-        self.last = 0;
-        let mut k = 1;
-        while k < 64 {
-            let rs = ac.decode(&mut self.bits)?;
-            let (r, s) = (usize::from(rs >> 4), u32::from(rs & 15));
-            if s == 0 {
-                if r != 15 {
-                    break;
-                }
-                k += 16;
-                continue;
-            }
-            k += r;
-            let slot = blk.get_mut(k).ok_or_else(|| err("AC coefficient past the end of the block"))?;
-            *slot = extend(self.bits.get(s), s);
-            self.last = k;
+        extend(bits.get(t), t)
+    };
+    *pred = pred.wrapping_add(diff);
+    blk[0] = *pred;
+    let mut k = 1;
+    while k < 64 {
+        bits.ensure(31);
+        let e = ac.lookup(bits);
+        if e.total_len() != 0 {
+            // A coefficient whose code and bits the lookahead holds.
+            k += usize::from(e.symbol() >> 4);
+            let Some(slot) = blk.get_mut(k) else {
+                bits.consume(e.code_len());
+                return Err(err("AC coefficient past the end of the block"));
+            };
+            bits.consume(e.total_len());
+            *slot = e.value();
+            // At most 63 AC coefficients: `n` stays below 64.
+            written[*n & 63] = k as u8;
+            *n += 1;
             k += 1;
+            continue;
         }
-        if self.bits.exhausted {
-            return Err(err("entropy-coded data ends before the scan does"));
+        let rs = if e.code_len() != 0 {
+            bits.consume(e.code_len());
+            e.symbol()
+        } else {
+            let (rs, after) = ac.decode_long(*bits);
+            *bits = after;
+            rs?
+        };
+        let (r, s) = (usize::from(rs >> 4), u32::from(rs & 15));
+        if s == 0 {
+            if r != 15 {
+                break;
+            }
+            k += 16;
+            continue;
         }
-        Ok(())
+        k += r;
+        let slot = blk.get_mut(k).ok_or_else(|| err("AC coefficient past the end of the block"))?;
+        *slot = extend(bits.get(s), s);
+        written[*n & 63] = k as u8;
+        *n += 1;
+        k += 1;
     }
+    if bits.exhausted() {
+        return Err(err("entropy-coded data ends before the scan does"));
+    }
+    Ok(())
 }
 
 /// Huffman-coded progressive scan state (G.1.2). EOB runs span blocks in a scan.
@@ -341,7 +512,7 @@ impl ScanDecoder for ProgressiveHuffmanScan<'_> {
             }
             ArithMode::Sequential => return Err(err("invalid progressive scan mode")),
         }
-        if self.bits.exhausted {
+        if self.bits.exhausted() {
             return Err(err("entropy-coded data ends before the scan does"));
         }
         Ok(())

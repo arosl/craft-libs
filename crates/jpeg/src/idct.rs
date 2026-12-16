@@ -28,15 +28,26 @@ pub(super) fn idct_basis() -> Idct {
     Idct { t, tt }
 }
 
+/// The zigzag indices of every AC coefficient.
+pub(super) const ALL_AC: [u8; 63] = {
+    let mut a = [0u8; 63];
+    let mut k = 0;
+    while k < 63 {
+        a[k] = k as u8 + 1;
+        k += 1;
+    }
+    a
+};
+
 /// One block's samples (A.3.3): `blk` (zigzag order) dequantized with `q`, inverse transformed,
 /// level-shifted and clamped to `0..=max`, written to the 8 rows of 8 at the start of `out`
-/// that are `stride` apart. Rows that `out` doesn't reach are left out. The coefficients past
-/// zigzag index `last` are zero (63 when that is not known).
-pub(super) fn idct_block(blk: &[i32; 64], last: usize, q: &[u16; 64], idct: &Idct, max: f32, out: &mut [f32], stride: usize) {
+/// that are `stride` apart. Rows that `out` doesn't reach are left out. The AC coefficients
+/// other than those at the zigzag indices `ac` are zero ([`ALL_AC`] when that is not known).
+pub(super) fn idct_block(blk: &[i32; 64], ac: &[u8], q: &[u16; 64], idct: &Idct, max: f32, out: &mut [f32], stride: usize) {
     let (basis, tt) = (&idct.t, &idct.tt);
     let shift = (max + 1.0) / 2.0;
-    let coded = blk.get(..=last).unwrap_or(blk);
-    if coded.get(1..).unwrap_or_default().iter().all(|&c| c == 0) {
+    let coef = |k: u8| blk.get(usize::from(k)).copied().unwrap_or(0);
+    if ac.iter().all(|&k| coef(k) == 0) {
         // Only DC: every sample is T[y][0] · T[x][0] · F[0][0], the same products the full
         // transform below sums (its other terms are zero), so the result is identical.
         let t = basis[0][0];
@@ -50,9 +61,12 @@ pub(super) fn idct_block(blk: &[i32; 64], last: usize, q: &[u16; 64], idct: &Idc
     }
     // F[v][u], dequantized, and which rows v hold a coefficient.
     let mut f = [[0f32; 8]; 8];
-    let mut rows = 0u8;
-    for ((&c, &z), &qk) in coded.iter().zip(&ZIGZAG).zip(q) {
-        f[z / 8][z % 8] = c as f32 * f32::from(qk);
+    f[0][0] = blk[0] as f32 * f32::from(q[0]);
+    let mut rows = u8::from(blk[0] != 0);
+    for &k in ac {
+        let k = usize::from(k) & 63;
+        let (c, z) = (blk[k], ZIGZAG[k]);
+        f[z / 8][z % 8] = c as f32 * f32::from(q[k]);
         rows |= u8::from(c != 0) << (z / 8);
     }
     // Rows: r[v][x] = Σu T[x][u] F[v][u]; then columns: s[y][x] = Σv T[y][v] r[v][x]. Each sum is
@@ -97,77 +111,104 @@ pub(super) fn reconstruct(comp: &Component, q: &[u16; 64], idct: &Idct, max: f32
     for (n, blk) in comp.coefs.iter().enumerate() {
         let (bx, by) = (n % comp.bw, n / comp.bw);
         if let Some(out) = plane.get_mut(by * 8 * stride + bx * 8..) {
-            idct_block(blk, 63, q, idct, max, out, stride);
+            idct_block(blk, &ALL_AC, q, idct, max, out, stride);
         }
     }
     plane
 }
 
-pub(super) fn idct_basis_n(n: usize) -> Vec<Vec<f32>> {
-    let mut t = vec![vec![0f32; n]; n];
-    for (x, row) in t.iter_mut().enumerate() {
-        for (u, v) in row.iter_mut().enumerate() {
+/// The reduced inverse transform into `n × n` samples (`n` is 4, 2 or 1): `t[x][u]` of an
+/// `n`-point DCT (zero past `n`), and its transpose.
+pub(super) struct ScaledIdct {
+    n: usize,
+    t: [[f32; 8]; 8],
+    tt: [[f32; 8]; 8],
+}
+
+pub(super) fn idct_basis_n(n: usize) -> ScaledIdct {
+    let mut t = [[0f32; 8]; 8];
+    for (x, row) in t.iter_mut().enumerate().take(n) {
+        for (u, v) in row.iter_mut().enumerate().take(n) {
             let c = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
             *v = c / 2.0 * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / (2 * n) as f32).cos();
         }
     }
-    t
+    let mut tt = [[0f32; 8]; 8];
+    for (x, row) in t.iter().enumerate() {
+        for (u, &v) in row.iter().enumerate() {
+            tt[u][x] = v;
+        }
+    }
+    ScaledIdct { n, t, tt }
 }
 
-/// One block's reduced `n × n` samples (`n` is 4, 2 or 1), dequantized with `q`, inverse
-/// transformed, level-shifted and clamped to `0..=max`, written to `n` rows of `n` at `out`
-/// that are `stride` apart.
-pub(super) fn idct_block_scaled(blk: &[i32; 64], q: &[u16; 64], basis: &[Vec<f32>], max: f32, out: &mut [f32], stride: usize, n: usize) {
+/// One block's reduced `n × n` samples (`basis.n`), dequantized with `q`, inverse transformed,
+/// level-shifted and clamped to `0..=max`, written to `n` rows of `n` at `out` that are `stride`
+/// apart. The AC coefficients other than those at the zigzag indices `ac` are zero ([`ALL_AC`]
+/// when that is not known).
+pub(super) fn idct_block_scaled(blk: &[i32; 64], ac: &[u8], q: &[u16; 64], basis: &ScaledIdct, max: f32, out: &mut [f32], stride: usize) {
+    match basis.n {
+        4 => scaled_block::<4>(blk, ac, q, basis, max, out, stride),
+        2 => scaled_block::<2>(blk, ac, q, basis, max, out, stride),
+        1 => scaled_block::<1>(blk, ac, q, basis, max, out, stride),
+        _ => {}
+    }
+}
+
+/// [`idct_block_scaled`] into `N × N` samples. Each sum starts at 0 and is taken in order of u
+/// (of v), `N` values of x at a time.
+#[inline(always)]
+fn scaled_block<const N: usize>(blk: &[i32; 64], ac: &[u8], q: &[u16; 64], basis: &ScaledIdct, max: f32, out: &mut [f32], stride: usize) {
     let shift = (max + 1.0) / 2.0;
-    if n == 1 || blk[1..].iter().all(|&c| c == 0) {
-        let t = basis[0][0];
+    if N == 1 || ac.iter().all(|&k| blk.get(usize::from(k)).is_none_or(|&c| c == 0)) {
+        let t = basis.t[0][0];
         let v = (t * (t * (blk[0] as f32 * f32::from(q[0]))) + shift).clamp(0.0, max);
-        for y in 0..n {
-            if let Some(row) = out.get_mut(y * stride..y * stride + n) {
+        for y in 0..N {
+            if let Some(row) = out.get_mut(y * stride..y * stride + N) {
                 row.fill(v);
             }
         }
         return;
     }
-    let mut f = [[0f32; 8]; 8];
-    for (k, (&c, &z)) in blk.iter().zip(&ZIGZAG).enumerate() {
-        if c != 0 {
-            let (v, u) = (z / 8, z % 8);
-            if v < n && u < n {
-                f[v][u] = c as f32 * f32::from(q[k]);
+    let mut f = [[0f32; N]; N];
+    for k in std::iter::once(0).chain(ac.iter().map(|&k| usize::from(k) & 63)) {
+        let (c, z) = (blk[k], ZIGZAG[k]);
+        let (v, u) = (z / 8, z % 8);
+        if c != 0 && v < N && u < N {
+            f[v][u] = c as f32 * f32::from(q[k]);
+        }
+    }
+    let mut r = [[0f32; N]; N];
+    for (fv, rv) in f.iter().zip(r.iter_mut()) {
+        for (&fu, tu) in fv.iter().zip(&basis.tt) {
+            for (a, &t) in rv.iter_mut().zip(tu) {
+                *a += t * fu;
             }
         }
     }
-    let mut r = vec![vec![0f32; n]; n];
-    for v in 0..n {
-        for x in 0..n {
-            let mut acc = 0.0f32;
-            for u in 0..n {
-                acc += basis[x][u] * f[v][u];
+    for (y, ty) in basis.t.iter().enumerate().take(N) {
+        let mut acc = [0f32; N];
+        for (&t, rv) in ty.iter().zip(&r) {
+            for (a, &rx) in acc.iter_mut().zip(rv) {
+                *a += t * rx;
             }
-            r[v][x] = acc;
         }
-    }
-    for (y, basis_row) in basis.iter().enumerate().take(n) {
-        if let Some(row) = out.get_mut(y * stride..y * stride + n) {
-            for (x, o) in row.iter_mut().enumerate() {
-                let mut acc = 0.0f32;
-                for v in 0..n {
-                    acc += basis_row[v] * r[v][x];
-                }
-                *o = (acc + shift).clamp(0.0, max);
+        if let Some(row) = out.get_mut(y * stride..y * stride + N) {
+            for (o, a) in row.iter_mut().zip(acc) {
+                *o = (a + shift).clamp(0.0, max);
             }
         }
     }
 }
 
-pub(super) fn reconstruct_scaled(comp: &Component, q: &[u16; 64], basis: &[Vec<f32>], max: f32, n: usize) -> Vec<f32> {
+pub(super) fn reconstruct_scaled(comp: &Component, q: &[u16; 64], basis: &ScaledIdct, max: f32) -> Vec<f32> {
+    let n = basis.n;
     let stride = comp.bw * n;
     let mut plane = vec![0f32; stride * comp.bh * n];
     for (idx, blk) in comp.coefs.iter().enumerate() {
         let (bx, by) = (idx % comp.bw, idx / comp.bw);
         if let Some(out) = plane.get_mut(by * n * stride + bx * n..) {
-            idct_block_scaled(blk, q, basis, max, out, stride, n);
+            idct_block_scaled(blk, &ALL_AC, q, basis, max, out, stride);
         }
     }
     plane
@@ -243,6 +284,19 @@ pub(super) fn to_u8(p: f32) -> u8 {
     let r = x - MAGIC;
     let n = x.to_bits().wrapping_sub(MAGIC.to_bits()) as i32;
     (n + i32::from(p - r == 0.5)) as u8
+}
+
+/// [`to_u8`] of a `p` within ±2²² (no NaN), as every colour of samples in `0..=255` is: the same
+/// byte, with the clamp after the rounding, in integers, where it costs less. Adding 1.5 · 2²³
+/// rounds every such `p` to the nearest integer, ties to even, in the low bits. Any other `p`
+/// gives some byte, never a panic.
+#[inline]
+pub(super) fn to_u8_near(p: f32) -> u8 {
+    const MAGIC: f32 = 12_582_912.0;
+    let x = p + MAGIC;
+    let r = x - MAGIC;
+    let n = x.to_bits().wrapping_sub(MAGIC.to_bits()) as i32;
+    n.wrapping_add(i32::from(p - r == 0.5)).clamp(0, 255) as u8
 }
 
 /// `top = a + (b − a)·fx` of every output column of a source row (`a`, `b` at the columns `xs`
@@ -492,7 +546,7 @@ pub(super) fn render_scaled(frame: Frame, tables: &Tables, adobe_transform: Opti
     for comp in &frame.comps {
         let q = comp.quant.or_else(|| tables.quant.get(comp.tq).copied().flatten());
         let q = q.ok_or_else(|| err("component uses an undefined quantization table"))?;
-        let plane = reconstruct_scaled(comp, &q, &basis, max, n);
+        let plane = reconstruct_scaled(comp, &q, &basis, max);
         let (cw, ch) = (comp.cw.div_ceil(1 << shrink), comp.ch.div_ceil(1 << shrink));
         planes.push(Plane::new(plane, comp.bw * n, (w, h), (cw, ch), (comp.h, comp.v), (frame.hmax, frame.vmax)));
     }

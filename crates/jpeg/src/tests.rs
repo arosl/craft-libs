@@ -30,6 +30,25 @@ fn to_u8_rounds_half_away_from_zero() {
     }
 }
 
+/// `to_u8_near` gives `to_u8`'s byte within ±2²²: at every integer and half step around the
+/// colours of 8-bit samples, the floats next to them, and the ends of the range.
+#[test]
+fn to_u8_near_equals_to_u8() {
+    let mut values = vec![-0.0, 0.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 4_194_303.5, -4_194_303.5, 1e6, -1e6];
+    for k in -600..=900 {
+        for v in [k as f32, k as f32 + 0.5] {
+            values.extend([v, v.next_down(), v.next_up()]);
+        }
+    }
+    for v in values {
+        assert_eq!(super::idct::to_u8_near(v), super::idct::to_u8(v), "{v}");
+    }
+    // Outside the range the byte is unspecified, but it never panics (overflow checks are on).
+    for v in [f32::MIN, -1.3e7, -3e9, 3e9, f32::MAX, f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+        let _ = super::idct::to_u8_near(v);
+    }
+}
+
 /// The interpolation across a component with half the columns gives the bits the general one
 /// gives, at every width (odd ones end on a single column); other maps take the general one.
 #[test]
@@ -630,6 +649,239 @@ fn huffman_scan_out_of_data_is_not_clean() {
     cut.extend([0xFF, 0xD9]);
     assert!(!decode(&out, &Limits::default(), None).unwrap().damaged);
     assert!(decode(&cut, &Limits::default(), None).unwrap().damaged);
+}
+
+/// The Huffman reader and sequential block decoding of F.2.2 one bit at a time (F.2.2.3–F.2.2.5),
+/// with a 32-bit buffer: the reference for [`huffman::HuffmanScan`], which reads codes, and codes
+/// with their coefficient, through lookahead tables and a 64-bit buffer.
+struct BitAtATime<'a> {
+    d: &'a [u8],
+    pos: usize,
+    acc: u32,
+    n: u32,
+    pad: u32,
+    exhausted: bool,
+}
+
+impl BitAtATime<'_> {
+    fn get(&mut self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        while self.n <= 24 {
+            let v = scan::next_byte(self.d, &mut self.pos).unwrap_or_else(|| {
+                self.pad += 8;
+                0
+            });
+            self.acc |= u32::from(v) << (24 - self.n);
+            self.n += 8;
+        }
+        if n > self.n.saturating_sub(self.pad) {
+            self.exhausted = true;
+        }
+        let v = self.acc >> (32 - n);
+        self.acc <<= n;
+        self.n -= n;
+        self.pad = self.pad.min(self.n);
+        v
+    }
+
+    fn decode(&mut self, h: &huffman::Huffman) -> Result<u8, Error> {
+        let mut code = 0i32;
+        for l in 1..=16 {
+            code = (code << 1) | self.get(1) as i32;
+            if code <= h.maxcode[l] {
+                let idx = h.valptr[l] + code - h.mincode[l];
+                return usize::try_from(idx).ok().and_then(|i| h.values.get(i)).copied().ok_or_else(|| err("bad Huffman code"));
+            }
+        }
+        Err(err("bad Huffman code"))
+    }
+
+    fn block(&mut self, dc: &huffman::Huffman, ac: &huffman::Huffman, pred: &mut i32, blk: &mut [i32; 64]) -> Result<(), Error> {
+        let t = u32::from(self.decode(dc)?);
+        if t > 15 {
+            return Err(err("bad DC difference category"));
+        }
+        *pred = pred.wrapping_add(huffman::extend(self.get(t), t));
+        blk[0] = *pred;
+        let mut k = 1;
+        while k < 64 {
+            let rs = self.decode(ac)?;
+            let (r, s) = (usize::from(rs >> 4), u32::from(rs & 15));
+            if s == 0 {
+                if r != 15 {
+                    break;
+                }
+                k += 16;
+                continue;
+            }
+            k += r;
+            let slot = blk.get_mut(k).ok_or_else(|| err("AC coefficient past the end of the block"))?;
+            *slot = huffman::extend(self.get(s), s);
+            k += 1;
+        }
+        if self.exhausted {
+            return Err(err("entropy-coded data ends before the scan does"));
+        }
+        Ok(())
+    }
+
+    /// [`huffman::Bits::data_left`] of this reader.
+    fn data_left(&self) -> bool {
+        if self.n.saturating_sub(self.pad) >= 8 {
+            return true;
+        }
+        let mut p = self.pos;
+        while self.d.get(p) == Some(&0xFF) {
+            p += 1;
+        }
+        self.d.get(p).is_some_and(|&v| p == self.pos || v == 0x00)
+    }
+}
+
+/// Sequential blocks decode as the bit-at-a-time procedure decodes them, block after block of
+/// one stream up to the first error: the same coefficients, predictor, error and data left, and
+/// the AC indices written are those of the non-zero coefficients. The tables have codes up to 16
+/// bits long (past the lookahead), gaps and values of any size and run; the streams are random,
+/// with stuffed `FF 00` bytes, fill bytes, restart and other markers, and ends at any point.
+#[test]
+fn sequential_blocks_decode_as_the_bit_at_a_time_procedure() {
+    let mut seed = 0x2545_f491u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    // Nearly complete code sets (some codes left over), from length 1 or 8 on.
+    let mut table = |dc: bool, shortest: usize| {
+        let (mut counts, mut room, mut total) = ([0u8; 16], 1u32 << 16, 0u32);
+        for (l, c) in (1..=16usize).zip(counts.iter_mut()) {
+            let fit = (room >> (16 - l)).min(256 - total);
+            let n = match l {
+                16 => fit.saturating_sub(next() % 3),
+                _ if l < shortest => 0,
+                _ => next() % (fit.min(6) + 1),
+            };
+            *c = n as u8;
+            (room, total) = (room - (n << (16 - l)), total + n);
+        }
+        let values: Vec<u8> = (0..total)
+            .map(|_| match (dc, next() % 16) {
+                (_, 0) => next() as u8,
+                (true, _) => (next() % 12) as u8,
+                (false, 1 | 2) => 0x00,
+                (false, 3) => 0xF0,
+                (false, _) => ((next() % 16) << 4 | (next() % 10 + 1)) as u8,
+            })
+            .collect();
+        huffman::Huffman::new(&counts, &values)
+    };
+    let tables: Vec<(huffman::Huffman, huffman::Huffman)> = (0..24)
+        .filter_map(|i| Some((table(true, if i % 4 == 0 { 8 } else { 1 }).ok()?, table(false, if i % 3 == 0 { 8 } else { 1 }).ok()?)))
+        .collect();
+    assert!(tables.len() > 20);
+    let mut rng = 0x9e37_79b9u32;
+    let mut byte = move || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (rng >> 24) as u8
+    };
+    let (mut blocks, mut errors) = (0, 0);
+    for case in 0..600 {
+        let (dc, ac) = (&tables[case % tables.len()].0, &tables[(case * 7 + 3) % tables.len()].1);
+        let len = usize::from(byte()) * 2;
+        let mut d = Vec::with_capacity(len + 2);
+        while d.len() < len {
+            match byte() {
+                0..=4 => d.extend([0xFF, 0x00]),
+                5 => d.extend([0xFF, 0xFF, 0x00]),
+                6 if case % 3 == 0 => d.extend([0xFF, 0xD0 + byte() % 8]),
+                7 if case % 5 == 0 => d.extend([0xFF, 0xD9]),
+                v => d.push(if v == 0xFF { 0xFE } else { v }),
+            }
+        }
+        let mut new = huffman::HuffmanScan { bits: huffman::Bits::new(&d), tables: vec![(dc, ac)], pred: [0; 4], ac: [0; 64], written: 0 };
+        let mut old = BitAtATime { d: &d, pos: 0, acc: 0, n: 0, pad: 0, exhausted: false };
+        let mut pred = 0;
+        for _ in 0..64 {
+            let (mut a, mut b) = ([0i32; 64], [0i32; 64]);
+            let got = scan::ScanDecoder::block(&mut new, 0, &mut a);
+            let want = old.block(dc, ac, &mut pred, &mut b);
+            blocks += 1;
+            assert_eq!(got, want, "case {case}");
+            assert_eq!((a, new.pred[0]), (b, pred), "case {case}");
+            let nonzero: Vec<u8> = (1..64u8).filter(|&k| b[usize::from(k)] != 0).collect();
+            assert_eq!(new.written(), nonzero.as_slice(), "case {case}");
+            assert_eq!(new.bits.data_left(), old.data_left(), "case {case}");
+            if want.is_err() {
+                errors += 1;
+                break;
+            }
+        }
+    }
+    // Both outcomes are common, so both paths are compared.
+    assert!(errors > 100 && blocks > 2 * errors, "{blocks} blocks, {errors} errors");
+}
+
+/// The reduced inverse transform gives the bits of its definition: each sample the sum, from 0
+/// and in order, of the `n`-point basis times the dequantized coefficients, rows first.
+#[test]
+fn reduced_transform_equals_its_definition() {
+    let mut seed = 11u32;
+    for n in [4usize, 2, 1] {
+        let basis = idct::idct_basis_n(n);
+        let t: Vec<Vec<f32>> = (0..n)
+            .map(|x| {
+                (0..n)
+                    .map(|u| {
+                        let c = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                        c / 2.0 * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / (2 * n) as f32).cos()
+                    })
+                    .collect()
+            })
+            .collect();
+        for case in 0..400 {
+            let mut blk = [0i32; 64];
+            let mut q = [1u16; 64];
+            for k in 0..64 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                q[k] = (seed >> 20) as u16 % 99 + 1;
+                if k == 0 || (seed >> 8).is_multiple_of(2 + case % 9) {
+                    blk[k] = ((seed >> 10) % 2047) as i32 - 1023;
+                }
+            }
+            let ac: Vec<u8> = (1..64u8).filter(|&k| blk[usize::from(k)] != 0).collect();
+            let mut f = vec![vec![0f32; n]; n];
+            for (k, &z) in ZIGZAG.iter().enumerate() {
+                if z / 8 < n && z % 8 < n {
+                    f[z / 8][z % 8] = blk[k] as f32 * f32::from(q[k]);
+                }
+            }
+            let dc_only = ac.is_empty() || n == 1;
+            let mut want = vec![0f32; n * n];
+            for y in 0..n {
+                for x in 0..n {
+                    want[y * n + x] = if dc_only {
+                        let t = t[0][0];
+                        (t * (t * (blk[0] as f32 * f32::from(q[0]))) + 128.0).clamp(0.0, 255.0)
+                    } else {
+                        let r = |v: usize| (0..n).fold(0.0f32, |a, u| a + t[x][u] * f[v][u]);
+                        ((0..n).fold(0.0f32, |a, v| a + t[y][v] * r(v)) + 128.0).clamp(0.0, 255.0)
+                    };
+                }
+            }
+            for list in [&ac[..], &idct::ALL_AC[..]] {
+                let mut got = vec![0f32; n * n];
+                idct::idct_block_scaled(&blk, list, &q, &basis, 255.0, &mut got, n);
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "n {n} case {case}"
+                );
+            }
+        }
+    }
 }
 
 /// A baseline file from `jpeg-encoder`, relabeled SOF1, decodes like zune decodes the original.

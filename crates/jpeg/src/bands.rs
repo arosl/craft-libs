@@ -1,7 +1,10 @@
 //! Band-at-a-time decoding of sequential Huffman-coded 8-bit JPEG: see [`Bands`].
 
 use crate::huffman::{Bits, Huffman, HuffmanScan};
-use crate::idct::{Across, Idct, blend, idct_basis, idct_basis_n, idct_block, idct_block_scaled, is_ycc, to_color, to_u8, upsample_map, ycc_to_rgb};
+use crate::idct::{
+    Across, Idct, ScaledIdct, blend, idct_basis, idct_basis_n, idct_block, idct_block_scaled, is_ycc, to_color, to_u8, to_u8_near, upsample_map,
+    ycc_to_rgb,
+};
 use crate::parse::{Header, Tables, be16, check_frame, parse_dac, parse_dht, parse_dqt, parse_header};
 use crate::scan::{ScanDecoder, parse_scan, scan_end};
 use crate::{Decoded, Error, Limits, Samples, err, unsupported};
@@ -356,7 +359,13 @@ impl<'a> Bands<'a> {
     pub fn reader(&self) -> Reader<'_> {
         let slots = 2 * self.lag + 1;
         Reader {
-            dec: HuffmanScan { bits: Bits::new(self.data), tables: self.scan.iter().map(|(_, dc, ac)| (dc, ac)).collect(), pred: [0; 4], last: 0 },
+            dec: HuffmanScan {
+                bits: Bits::new(self.data),
+                tables: self.scan.iter().map(|(_, dc, ac)| (dc, ac)).collect(),
+                pred: [0; 4],
+                ac: [0; 64],
+                written: 0,
+            },
             planes: self.comps.iter().map(|c| vec![0f32; slots * c.vb * self.n * c.stride]).collect(),
             lines: self.comps.iter().map(|c| if c.xs.is_some() || c.ys.is_some() { vec![0f32; self.width] } else { Vec::new() }).collect(),
             across: self.comps.iter().map(|c| Across::new(c.xs.as_deref(), self.width)).collect(),
@@ -403,7 +412,7 @@ pub struct Reader<'b> {
     idct: Idct,
     /// The reduced inverse transform's basis when blocks reconstruct into fewer than 8 samples
     /// across.
-    scaled: Option<Vec<Vec<f32>>>,
+    scaled: Option<ScaledIdct>,
     /// The next MCU line to decode and the next band to hand out.
     decoded: usize,
     next: usize,
@@ -431,7 +440,7 @@ impl<'b> Reader<'b> {
         // subsampled down: start at the seek point before it.
         let from = if b.lag > 0 && at > 0 { at - 1 } else { at };
         let &(first, offset) = b.seek.get(from).ok_or_else(|| unsupported("no seek point"))?;
-        self.dec.bits = Bits { pos: offset, ..Bits::new(b.data) };
+        self.dec.bits = Bits::at(b.data, offset);
         self.dec.pred = [0; 4];
         self.decoded = first;
         self.next = band;
@@ -508,8 +517,8 @@ impl<'b> Reader<'b> {
                             };
                         }
                         match &self.scaled {
-                            None => idct_block(&blk, self.dec.last, &c.q, &self.idct, 255.0, out, c.stride),
-                            Some(basis) => idct_block_scaled(&blk, &c.q, basis, 255.0, out, c.stride, n),
+                            None => idct_block(&blk, self.dec.written(), &c.q, &self.idct, 255.0, out, c.stride),
+                            Some(basis) => idct_block_scaled(&blk, self.dec.written(), &c.q, basis, 255.0, out, c.stride),
                         }
                     }
                 }
@@ -571,14 +580,22 @@ impl<'b> Reader<'b> {
                 if let Some(xs) = &comp.xs {
                     acr.load(xs, y0, || row(y0));
                     acr.load(xs, y1, || row(y1));
-                    blend(line, acr.get(y0), acr.get(y1), fy);
+                    if comp.ys.is_some() {
+                        blend(line, acr.get(y0), acr.get(y1), fy);
+                    }
                 } else {
                     blend(line, row(y0), row(y1), fy);
                 }
             }
             let mut src: [&[f32]; 4] = [&[]; 4];
-            for (((c, comp), line), s) in b.comps.iter().enumerate().zip(lines.iter()).zip(src.iter_mut()) {
-                let row = if comp.xs.is_none() && comp.ys.is_none() { plane_row(b, planes, decoded, c, yy) } else { line.as_slice() };
+            for ((((c, comp), line), acr), s) in b.comps.iter().enumerate().zip(lines.iter()).zip(across.iter()).zip(src.iter_mut()) {
+                let row = match (&comp.xs, &comp.ys) {
+                    (None, None) => plane_row(b, planes, decoded, c, yy),
+                    // One source row, which the blend of a row with itself gives back (no sample is
+                    // -0).
+                    (Some(_), None) => acr.get(yy),
+                    _ => line.as_slice(),
+                };
                 *s = row.get(..w).unwrap_or_default();
             }
             let Some(out) = out.get_mut(r * w * nc..(r + 1) * w * nc) else { continue };
@@ -673,16 +690,17 @@ fn inert_after(b: &[u8], mut i: usize) -> bool {
     true
 }
 
-/// One output row from the components' rows `src` (`w` samples each; a short one reads as
-/// zeros): the colour conversion and rounding of [`to_color`] and [`to_u8`], with the common
-/// layouts written out so they compile to straight loops.
+/// One output row from the components' rows `src` (`w` samples each, in `0..=255`; a short one
+/// reads as zeros): the colour conversion and rounding of [`to_color`] and [`to_u8`], with the
+/// common layouts written out so they compile to straight loops (and round with [`to_u8_near`],
+/// which gives the same bytes for such samples and their colours).
 pub(crate) fn convert_row(src: &[&[f32]; 4], nc: usize, ycc: bool, out: &mut [u8]) {
     let w = out.len() / nc.max(1);
     let [a, b, c, d] = src.map(|s| if s.len() == w { s } else { &[][..] });
     match (nc, ycc, a.len() == w && (nc < 2 || b.len() == w) && (nc < 3 || c.len() == w) && (nc < 4 || d.len() == w)) {
         (1, _, true) => {
             for (o, &g) in out.iter_mut().zip(a) {
-                *o = to_u8(g);
+                *o = to_u8_near(g);
             }
         }
         (3, true, true) => {
@@ -695,7 +713,7 @@ pub(crate) fn convert_row(src: &[&[f32]; 4], nc: usize, ycc: bool, out: &mut [u8
                 let mut rgb = [[0u8; N]; 3];
                 for i in 0..N {
                     let [r, g, bl] = ycc_to_rgb(y[i], cb[i], cr[i], 128.0);
-                    (rgb[0][i], rgb[1][i], rgb[2][i]) = (to_u8(r), to_u8(g), to_u8(bl));
+                    (rgb[0][i], rgb[1][i], rgb[2][i]) = (to_u8_near(r), to_u8_near(g), to_u8_near(bl));
                 }
                 for (i, px) in o.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     *px = [rgb[0][i], rgb[1][i], rgb[2][i]];
@@ -705,12 +723,12 @@ pub(crate) fn convert_row(src: &[&[f32]; 4], nc: usize, ycc: bool, out: &mut [u8
             let (ta, tb, tc) = (a.get(done..).unwrap_or_default(), b.get(done..).unwrap_or_default(), c.get(done..).unwrap_or_default());
             for (o, ((&y, &cb), &cr)) in rest.as_chunks_mut::<3>().0.iter_mut().zip(ta.iter().zip(tb).zip(tc)) {
                 let [r, g, bl] = ycc_to_rgb(y, cb, cr, 128.0);
-                *o = [to_u8(r), to_u8(g), to_u8(bl)];
+                *o = [to_u8_near(r), to_u8_near(g), to_u8_near(bl)];
             }
         }
         (3, false, true) => {
             for (o, ((&r, &g), &bl)) in out.as_chunks_mut::<3>().0.iter_mut().zip(a.iter().zip(b).zip(c)) {
-                *o = [to_u8(r), to_u8(g), to_u8(bl)];
+                *o = [to_u8_near(r), to_u8_near(g), to_u8_near(bl)];
             }
         }
         _ => {
