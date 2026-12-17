@@ -151,6 +151,10 @@ if reader.damaged() { /* warn: part of the image is missing */ }
   bands are seek points. Readers on separate threads can `seek` to seek points and decode the
   bands up to the next one. Files with a restart interval at every line of MCUs, common in files
   Photoshop saved, decode on every core.
+- **Part of the image.** `Reader::advance_to(band)` moves a reader forward to `band` without
+  reconstructing the bands above it: their data is entropy-decoded, which finding where `band`
+  begins takes, but not transformed, upsampled or colour converted. Reading a window near the
+  bottom of a photo then costs about the entropy decoding of the rows above it, plus the window.
 - **Damaged data** leaves the rest of its restart interval at zero coefficients (mid grey) and
   decoding resumes at the next restart marker; without restart intervals the rest of the scan
   stays at zero, as in `decode`. An interval, or the scan, that leaves more than its padding
@@ -192,9 +196,10 @@ if reader.damaged() { /* warn: part of the image is missing */ }
 - `src/bands/tests.rs`: `Bands` against `decode`, sample for sample, over gray, YCbCr, CMYK and
   YCCK streams from `jpeg-encoder` (4:4:4, 4:2:2, 4:2:0, 4:4:0; restart intervals of 1 and 7
   MCUs and of one and two MCU lines) and over interleaved layouts from a test-only encoder
-  (factors of 3 and 4 across and down, four components), read in order and by seeking; against
-  `zune-jpeg`; on damaged data (with and without restarts, in the first interval, and bytes
-  added before a restart marker), limits, and the files it refuses. Reductions read in bands
+  (factors of 3 and 4 across and down, four components), read in order, by seeking and after
+  advancing to each band; against `zune-jpeg`; on damaged data (with and without restarts, in
+  the first interval, at the end, and bytes added before a restart marker), limits, and the
+  files it refuses. Reductions read in bands
   equal the whole-image reductions at 1/2, 1/4 and 1/8 over the same kinds of stream, and a
   reader holds no more than `Bands::reader_bytes` counts at each size.
 - `tests/conformance.rs` also decodes the Huffman-coded 8-bit test images in bands.

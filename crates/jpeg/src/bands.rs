@@ -454,7 +454,7 @@ impl<'b> Reader<'b> {
         }
         let need = (self.next + b.lag).min(b.mcuy - 1);
         while self.decoded <= need {
-            self.decode_line(self.decoded)?;
+            self.decode_line::<true>(self.decoded)?;
             self.decoded += 1;
         }
         let index = self.next;
@@ -468,8 +468,36 @@ impl<'b> Reader<'b> {
         Ok(Some(Band { index, y: y as u32, rows: rows as u32, samples: self.out.get(..len).unwrap_or_default() }))
     }
 
-    /// Entropy-decodes MCU line `m` and reconstructs its blocks into the planes.
-    fn decode_line(&mut self, m: usize) -> Result<(), Error> {
+    /// Moves forward to `band`: the next band handed out is `band` (none when it is past the
+    /// last band). The MCU lines before the first one `band` reads are entropy-decoded, which is
+    /// the only way to find where the data of `band` begins, but they are not reconstructed
+    /// (inverse transform, upsampling, colour conversion), so reaching a band near the bottom
+    /// costs about the entropy decoding of the bands above it. The bands handed out after it
+    /// have the same samples as when every band before it is read, and [`Reader::damaged`]
+    /// reports damage in the lines passed over too.
+    ///
+    /// A band before the next one is an error: reading backwards takes [`Reader::seek`]. When
+    /// `band` is a seek point, [`Reader::seek`] reaches it without decoding from band 0.
+    pub fn advance_to(&mut self, band: usize) -> Result<(), Error> {
+        let b = self.bands;
+        if band < self.next {
+            return Err(unsupported(format!("band {band} is before the next band, {}", self.next)));
+        }
+        let band = band.min(b.mcuy);
+        // The first MCU line `band` reads: the one above it when a component is subsampled down.
+        // Past the last band, every line, so that damage anywhere in the scan is reported.
+        let first = if band == b.mcuy { band } else { band.saturating_sub(b.lag) };
+        while self.decoded < first {
+            self.decode_line::<false>(self.decoded)?;
+            self.decoded += 1;
+        }
+        self.next = band;
+        Ok(())
+    }
+
+    /// Entropy-decodes MCU line `m`, and with `RECONSTRUCT` reconstructs its blocks into the
+    /// planes.
+    fn decode_line<const RECONSTRUCT: bool>(&mut self, m: usize) -> Result<(), Error> {
         let b = self.bands;
         let (slots, n) = (2 * b.lag + 1, b.n);
         let shift = 128.0;
@@ -487,6 +515,9 @@ impl<'b> Reader<'b> {
                         let at = base + by * n * c.stride + (mx * c.hb + bx) * n;
                         let out = plane.get_mut(at..).unwrap_or_default();
                         if i < self.skip_to {
+                            if !RECONSTRUCT {
+                                continue;
+                            }
                             // Zero coefficients: every sample is the level shift, at any size.
                             for y in 0..n {
                                 if let Some(row) = out.get_mut(y * c.stride..y * c.stride + n) {
@@ -506,6 +537,9 @@ impl<'b> Reader<'b> {
                                 _ if !self.resume => usize::MAX,
                                 interval => (i / interval + 1) * interval,
                             };
+                        }
+                        if !RECONSTRUCT {
+                            continue;
                         }
                         match &self.scaled {
                             None => idct_block(&blk, self.dec.last, &c.q, &self.idct, 255.0, out, c.stride),
@@ -538,7 +572,7 @@ impl<'b> Reader<'b> {
             }
             let need = (self.next + b.lag).min(b.mcuy - 1);
             while self.decoded <= need {
-                self.decode_line(self.decoded)?;
+                self.decode_line::<true>(self.decoded)?;
                 self.decoded += 1;
                 if self.first_bad == Some(0) {
                     // [`decode_whole`] leaves such data to the whole-image decode: no need to

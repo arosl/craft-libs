@@ -66,6 +66,25 @@ fn by_seeking(b: &Bands) -> Result<(Vec<u8>, bool), Error> {
     Ok((out, damaged))
 }
 
+/// The bands from `band` on, read after [`Reader::advance_to`] `band` from a reader that has
+/// read the first `read` bands, joined; and whether the reader saw damage.
+fn from_band(b: &Bands, read: usize, band: usize) -> Result<(Vec<u8>, bool), Error> {
+    let mut r = b.reader();
+    for _ in 0..read {
+        r.next_band()?;
+    }
+    r.advance_to(band)?;
+    let mut out = Vec::new();
+    let mut expect = band;
+    while let Some(band) = r.next_band()? {
+        assert_eq!(band.index, expect);
+        out.extend_from_slice(band.samples);
+        expect += 1;
+    }
+    assert_eq!(expect, b.bands().max(band));
+    Ok((out, r.damaged()))
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -488,6 +507,55 @@ fn damage_without_restarts_matches_the_whole_image_decode() {
     assert!(o == eight(&r));
 }
 
+/// After [`Reader::advance_to`] a band, a reader hands out the bands reading in order does, from
+/// band 0 and after reading some, with and without a component subsampled down (a halo line) and
+/// with restart intervals; after a seek too.
+#[test]
+fn advancing_gives_the_bands_reading_in_order_does() {
+    let layouts: [&[(usize, usize)]; 5] =
+        [&[(2, 2), (1, 1), (1, 1)], &[(2, 1), (1, 1), (1, 1)], &[(2, 4), (1, 2), (1, 2)], &[(1, 3), (1, 1), (1, 1)], &[(1, 1)]];
+    for comps in layouts {
+        for restart in [0, 3] {
+            let s = Stream { restart, ..Stream::new(29, 70, comps, 0, 11) }.encode();
+            let what = format!("{comps:?} restart {restart}");
+            let mut b = Bands::new(&s, &Limits::default(), None).unwrap();
+            let (seq, _) = in_order(&b).unwrap();
+            let (n, band_bytes) = (b.bands(), b.band_bytes());
+            for read in [0, 1, 2].into_iter().filter(|&r| r <= n) {
+                for band in read..=n + 1 {
+                    let (rest, damaged) = from_band(&b, read, band).unwrap();
+                    assert!(!damaged, "{what}");
+                    assert!(rest == seq[(band * band_bytes).min(seq.len())..], "{what}: advancing to band {band} after {read}");
+                }
+            }
+            b.find_seek_points();
+            let mut r = b.reader();
+            for p in b.seek_points().collect::<Vec<_>>().into_iter().rev() {
+                r.seek(p).unwrap();
+                r.advance_to(n - 1).unwrap();
+                let last = r.next_band().unwrap().expect("the last band");
+                assert!(last.samples == &seq[(n - 1) * band_bytes..], "{what}: advancing after a seek to {p}");
+            }
+        }
+    }
+}
+
+/// Advancing past the last band decodes the whole scan: damage in its last MCU line is reported
+/// also when a component is subsampled down, where the bands read the line above them.
+#[test]
+fn advancing_past_the_end_reports_damage_in_the_last_line() {
+    for comps in [&[(2, 2), (1, 1), (1, 1)][..], &[(2, 1), (1, 1), (1, 1)]] {
+        let s = Stream::new(53, 97, comps, 0, 5).encode();
+        let t = &s[..s.len() - 40];
+        let b = Bands::new(t, &Limits::default(), None).unwrap();
+        assert!(in_order(&b).unwrap().1, "{comps:?}");
+        for past in [b.bands(), b.bands() + 1] {
+            let (rest, damaged) = from_band(&b, 0, past).unwrap();
+            assert!(rest.is_empty() && damaged, "{comps:?} advancing to {past}");
+        }
+    }
+}
+
 /// With restart intervals, damage stays inside its interval: the next one decodes as in the
 /// undamaged file, whether read in order or by seeking.
 #[test]
@@ -517,6 +585,15 @@ fn damage_with_restarts_resumes_at_the_next_interval() {
     assert!(seq[..31 * row] == clean[..31 * row]);
     assert!(seq[32 * row..64 * row] != clean[32 * row..64 * row]);
     assert!(seq[65 * row..] == clean[65 * row..]);
+    // Advancing over the damaged interval reports it, and gives the bands after it as reading
+    // in order does; advancing to a band before the next one is refused.
+    let (rest, damaged) = from_band(&b, 0, 5).unwrap();
+    assert!(damaged);
+    assert!(rest == seq[5 * 16 * row..]);
+    let mut r = b.reader();
+    r.advance_to(1).unwrap();
+    assert!(!r.damaged());
+    assert!(r.advance_to(0).is_err());
     // The whole-image decode stops at the damage instead: the same up to it.
     let reference = decode(&t, &Limits::default(), None).unwrap();
     assert!(reference.damaged);

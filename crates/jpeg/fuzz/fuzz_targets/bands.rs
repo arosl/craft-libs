@@ -29,6 +29,16 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     assert_eq!(in_order.len(), bands.width() as usize * bands.height() as usize * usize::from(bands.components()));
+    // Advancing to a band, picked by the input length, gives the bands after it as reading in
+    // order does.
+    let skip = (data.len() / 4) % (bands.bands() + 1);
+    let mut reader = bands.reader();
+    reader.advance_to(skip).expect("advancing from band 0");
+    let mut rest = Vec::new();
+    while let Some(band) = reader.next_band().expect("a read after advancing") {
+        rest.extend_from_slice(band.samples);
+    }
+    assert!(rest == in_order[(skip * bands.band_bytes()).min(in_order.len())..], "advancing changes the samples");
     // Reading from every seek point, last first, gives the same samples.
     bands.find_seek_points();
     let points: Vec<usize> = bands.seek_points().collect();
