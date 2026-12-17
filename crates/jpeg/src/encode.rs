@@ -334,13 +334,19 @@ fn block_symbols(q: &[i16; 64], pred: &mut i32, mut sym: impl FnMut(bool, usize,
 /// baseline coefficient needs at most 11).
 type Token = u32;
 
+/// Symbol `s` of table `table` with its `n` extra bits `bits`, as a [`Token`].
+#[inline]
+fn token(table: usize, s: usize, bits: u32, n: u32) -> Token {
+    (s as u32 & 0xFF) | (table as u32) << 8 | (n & 0xF) << 10 | (bits & 0xFFFF) << 14
+}
+
 /// Append one block's symbols to `out` and count them in `freq` (by table, as in [`Token`]).
 fn tokenize_block(q: &[i16; 64], pred: &mut i32, chroma: bool, out: &mut Vec<Token>, freq: &mut [Freq; 4]) {
     let base = if chroma { 2 } else { 0 };
     block_symbols(q, pred, |is_ac, s, bits, n| {
         let table = base + is_ac as usize;
         freq[table][s & 0xFF] += 1;
-        out.push((s as u32 & 0xFF) | (table as u32) << 8 | (n & 0xF) << 10 | (bits & 0xFFFF) << 14);
+        out.push(token(table, s, bits, n));
     });
 }
 
@@ -354,6 +360,212 @@ fn write_tokens(tokens: &[Token], tables: &[Huff; 4]) -> Vec<u8> {
         w.put(bits, n);
     }
     w.finish()
+}
+
+/// What an encoder derives from the image's size and its options: the sampling, the MCU grid,
+/// the restart bands and the quantization.
+#[derive(Clone, Debug)]
+struct Layout {
+    width: usize,
+    height: usize,
+    channels: usize,
+    gray: bool,
+    /// Luma blocks of an MCU across and down.
+    hs: usize,
+    vs: usize,
+    /// The chroma planes' size.
+    cw: usize,
+    ch: usize,
+    /// MCUs across and down.
+    mx: usize,
+    my: usize,
+    /// Whole MCU rows in each restart band, and the bands.
+    rows_per_band: usize,
+    num_bands: usize,
+    ql: [u16; 64],
+    qc: [u16; 64],
+    rl: [f32; 64],
+    rc: [f32; 64],
+}
+
+impl Layout {
+    /// For dimensions in `1..=65535` and 1, 3 or 4 channels.
+    fn new(width: usize, height: usize, channels: usize, quality: u8, sub: ChromaSubsampling) -> Layout {
+        let gray = channels == 1;
+        let (hs, vs) = match (gray, sub) {
+            (true, _) | (false, ChromaSubsampling::S444) => (1usize, 1usize),
+            (false, ChromaSubsampling::S422) => (2, 1),
+            (false, ChromaSubsampling::S420) => (2, 2),
+        };
+        let ql = scaled_quant(&Q_LUMA, quality);
+        let qc = scaled_quant(&Q_CHROMA, quality);
+        let (mx, my) = (width.div_ceil(8 * hs), height.div_ceil(8 * vs));
+        // restart interval: whole MCU rows per band, ≤ 65535 MCUs, enough bands to keep all cores busy
+        let rows_per_band = (my / 64).clamp(1, (65_535 / mx.max(1)).max(1));
+        Layout {
+            width,
+            height,
+            channels,
+            gray,
+            hs,
+            vs,
+            cw: width.div_ceil(hs),
+            ch: height.div_ceil(vs),
+            mx,
+            my,
+            rows_per_band,
+            num_bands: my.div_ceil(rows_per_band),
+            rl: recip_table(&ql),
+            rc: recip_table(&qc),
+            ql,
+            qc,
+        }
+    }
+
+    /// Pixel rows in an MCU row.
+    fn mcu_h(&self) -> usize {
+        8 * self.vs
+    }
+
+    /// The samples of MCU row `mcu_y` in `data`, the whole image's (the last MCU row may be short).
+    fn mcu_row_pixels<'a>(&self, data: &'a [u8], mcu_y: usize) -> &'a [u8] {
+        let row = self.width * self.channels;
+        let y0 = mcu_y * self.mcu_h();
+        &data[y0 * row..((mcu_y + 1) * self.mcu_h()).min(self.height) * row]
+    }
+
+    /// Colour conversion (JFIF YCbCr, full range, level-shifted) of MCU row `mcu_y`, whose pixel
+    /// rows are `src`, one MCU row at a time (the planes of the whole image would be ~290 MB at
+    /// 24 MP, written and read back once): 4:4:4 Y, Cb, Cr at full resolution in one pass; 4:2:0 Y,
+    /// and the MCU row's rows of the half-size chroma planes straight from 2×2 RGB means
+    /// (conversion is linear: average first, then convert once).
+    fn convert(&self, src: &[u8], mcu_y: usize) -> Vec<Plane> {
+        let Layout { width, channels, gray, hs, vs, cw, .. } = *self;
+        let rows = src.len() / (width * channels);
+        let ncomp = if gray || hs == 2 { 1 } else { 3 };
+        let mut full: Vec<Vec<f32>> = (0..ncomp).map(|_| vec![0f32; rows * width]).collect();
+        for (k, src) in src.chunks_exact(width * channels).enumerate() {
+            let mut out: Vec<&mut [f32]> = full.iter_mut().map(|p| &mut p[k * width..(k + 1) * width]).collect();
+            if gray {
+                for (o, p) in out[0].iter_mut().zip(src.chunks_exact(channels)) {
+                    *o = p[0] as f32 - 128.0;
+                }
+                continue;
+            }
+            if out.len() == 1 {
+                for (o, p) in out[0].iter_mut().zip(src.chunks_exact(channels)) {
+                    *o = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32 - 128.0;
+                }
+                continue;
+            }
+            for (x, p) in src.chunks_exact(channels).enumerate() {
+                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                out[0][x] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                out[1][x] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+                out[2][x] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+            }
+        }
+        let mut planes: Vec<Plane> = full.into_iter().map(|data| Plane { w: width, h: rows, data }).collect();
+        if !gray && hs == 2 {
+            let crows = (mcu_y * 8..((mcu_y + 1) * 8).min(self.ch)).len();
+            let (mut cb, mut cr) = (vec![0f32; cw * crows], vec![0f32; cw * crows]);
+            for (cy, (ob, or)) in (0..crows).zip(cb.chunks_mut(cw).zip(cr.chunks_mut(cw))) {
+                for cx in 0..cw {
+                    let s = |k: usize| {
+                        let mut sum = 0.0;
+                        for dy in 0..vs {
+                            for dx in 0..hs {
+                                let y = (cy * vs + dy).min(rows - 1);
+                                let x = (cx * hs + dx).min(width - 1);
+                                sum += src[(y * width + x) * channels + k] as f32;
+                            }
+                        }
+                        sum / (hs * vs) as f32
+                    };
+                    let (r, g, b) = (s(0), s(1), s(2));
+                    ob[cx] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
+                    or[cx] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
+                }
+            }
+            planes.push(Plane { w: cw, h: crows, data: cb });
+            planes.push(Plane { w: cw, h: crows, data: cr });
+        }
+        #[cfg(test)]
+        low_memory_tests::record_planes(planes.iter().map(|p| p.data.len()).sum());
+        planes
+    }
+
+    /// The quantized blocks of MCU row `mcu_y`, whose pixel rows are `src`, in coding order, each
+    /// with its component (0 Y, 1 Cb, 2 Cr).
+    fn mcu_row_blocks(&self, mcu_y: usize, src: &[u8], mut emit: impl FnMut(&[i16; 64], usize)) {
+        let (mut blk, mut q) = ([0f32; 64], [0i16; 64]);
+        let planes = self.convert(src, mcu_y);
+        for mcu_x in 0..self.mx {
+            for vy in 0..self.vs {
+                for hx in 0..self.hs {
+                    planes[0].block(mcu_x * self.hs + hx, vy, &mut blk);
+                    fdct_quant(&blk, &self.rl, &mut q);
+                    emit(&q, 0);
+                }
+            }
+            if !self.gray {
+                for (c, plane) in planes.iter().enumerate().take(3).skip(1) {
+                    plane.block(mcu_x, 0, &mut blk);
+                    fdct_quant(&blk, &self.rc, &mut q);
+                    emit(&q, c);
+                }
+            }
+        }
+    }
+
+    /// The file up to the entropy-coded data: SOI, the APP segments (a JFIF APP0 first unless the
+    /// caller gave an APP0), the quantization tables, the frame, `tables` (DC luma, AC luma, DC
+    /// chroma, AC chroma), the restart interval when there is more than one band, and the scan.
+    fn headers(&self, out: &mut Vec<u8>, tables: &[([u8; 16], Vec<u8>); 4], app_segments: &[(u8, Vec<u8>)]) {
+        let Layout { width, height, gray, hs, vs, .. } = *self;
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        // JFIF APP0 first (callers may pass their own, e.g. with a print density)
+        if !app_segments.iter().any(|(m, _)| *m == 0xE0) {
+            segment(out, 0xE0, &[b'J', b'F', b'I', b'F', 0, 1, 2, 0, 0, 1, 0, 1, 0, 0]);
+        }
+        for (marker, payload) in app_segments {
+            segment(out, *marker, payload);
+        }
+        let dqt = |id: u8, q: &[u16; 64]| -> Vec<u8> {
+            let mut p = vec![id];
+            p.extend(ZIGZAG.iter().map(|&i| q[i] as u8));
+            p
+        };
+        segment(out, 0xDB, &dqt(0, &self.ql));
+        if !gray {
+            segment(out, 0xDB, &dqt(1, &self.qc));
+        }
+        let mut sof = vec![8];
+        sof.extend_from_slice(&(height as u16).to_be_bytes());
+        sof.extend_from_slice(&(width as u16).to_be_bytes());
+        if gray {
+            sof.extend_from_slice(&[1, 1, 0x11, 0]);
+        } else {
+            sof.extend_from_slice(&[3, 1, ((hs as u8) << 4) | vs as u8, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        }
+        segment(out, 0xC0, &sof);
+        let [(dlb, dlv), (alb, alv), (dcb, dcv), (acb, acv)] = tables;
+        dht(out, 0x00, dlb, dlv);
+        dht(out, 0x10, alb, alv);
+        if !gray {
+            dht(out, 0x01, dcb, dcv);
+            dht(out, 0x11, acb, acv);
+        }
+        let interval = (self.rows_per_band * self.mx) as u16;
+        if self.num_bands > 1 {
+            segment(out, 0xDD, &interval.to_be_bytes());
+        }
+        if gray {
+            segment(out, 0xDA, &[1, 1, 0x00, 0, 63, 0]);
+        } else {
+            segment(out, 0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
+        }
+    }
 }
 
 /// Planar component samples (level-shifted to −128..127) with edge replication on read.
@@ -452,9 +664,18 @@ pub fn encode_baseline_low_memory(
 
 fn validate_encode(data: &[u8], width: usize, height: usize, channels: usize, app_segments: &[(u8, Vec<u8>)]) -> Result<(), EncodeError> {
     let fits = width.checked_mul(height).and_then(|n| n.checked_mul(channels)).is_some_and(|n| n <= data.len());
-    if !fits || width == 0 || height == 0 || width > 65_535 || height > 65_535 || !matches!(channels, 1 | 3 | 4) {
+    if !fits || !valid_frame(width, height, channels) {
         return Err(EncodeError::InvalidInput(format!("{width}x{height}, {channels} channels, {} bytes", data.len())));
     }
+    validate_app_segments(app_segments)
+}
+
+/// Dimensions in `1..=65535` and 1, 3 or 4 channels.
+fn valid_frame(width: usize, height: usize, channels: usize) -> bool {
+    width != 0 && height != 0 && width <= 65_535 && height <= 65_535 && matches!(channels, 1 | 3 | 4)
+}
+
+fn validate_app_segments(app_segments: &[(u8, Vec<u8>)]) -> Result<(), EncodeError> {
     if app_segments.iter().any(|(marker, payload)| !(0xE0..=0xEF).contains(marker) || payload.len() > 65_533) {
         return Err(EncodeError::InvalidInput("APP markers must be 0xE0..=0xEF with payloads no larger than 65533 bytes".into()));
     }
@@ -491,111 +712,23 @@ fn encode_impl(
     // The public entry takes caller-sized dimensions: refuse (an empty output) what would size an allocation from
     // them or index past `data`, rather than panic or allocate for them.
     let fits = width.checked_mul(height).and_then(|n| n.checked_mul(channels)).is_some_and(|n| n <= data.len());
-    if !fits || width == 0 || height == 0 || width > 65_535 || height > 65_535 || !matches!(channels, 1 | 3 | 4) {
+    if !fits || !valid_frame(width, height, channels) {
         return Vec::new();
     }
-    let gray = channels == 1;
-    let (hs, vs) = match (gray, sub) {
-        (true, _) | (false, ChromaSubsampling::S444) => (1usize, 1usize),
-        (false, ChromaSubsampling::S422) => (2, 1),
-        (false, ChromaSubsampling::S420) => (2, 2),
-    };
     #[cfg(feature = "parallel")]
     use rayon::prelude::*;
-    // colour conversion (JFIF YCbCr, full range, level-shifted) of the pixel rows `rows`, one band's worth at a
-    // time (in the band's task: the planes of the whole image would be ~290 MB at 24 MP, written and read back
-    // once): 4:4:4 Y, Cb, Cr at full resolution in one pass; 4:2:0 Y, and chroma (rows `crows` of the
-    // half-size planes) straight from 2×2 RGB means (conversion is linear: average first, then convert once)
-    let ncomp = if gray || hs == 2 { 1 } else { 3 };
-    let (cw, ch) = (width.div_ceil(hs), height.div_ceil(vs));
-    let convert = |rows: std::ops::Range<usize>, crows: std::ops::Range<usize>| -> Vec<Plane> {
-        let mut full: Vec<Vec<f32>> = (0..ncomp).map(|_| vec![0f32; rows.len() * width]).collect();
-        for (k, y) in rows.clone().enumerate() {
-            let src = &data[y * width * channels..(y + 1) * width * channels];
-            let mut out: Vec<&mut [f32]> = full.iter_mut().map(|p| &mut p[k * width..(k + 1) * width]).collect();
-            if gray {
-                for (o, p) in out[0].iter_mut().zip(src.chunks_exact(channels)) {
-                    *o = p[0] as f32 - 128.0;
-                }
-                continue;
-            }
-            if out.len() == 1 {
-                for (o, p) in out[0].iter_mut().zip(src.chunks_exact(channels)) {
-                    *o = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32 - 128.0;
-                }
-                continue;
-            }
-            for (x, p) in src.chunks_exact(channels).enumerate() {
-                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
-                out[0][x] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
-                out[1][x] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
-                out[2][x] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
-            }
-        }
-        let mut planes: Vec<Plane> = full.into_iter().map(|data| Plane { w: width, h: rows.len(), data }).collect();
-        if !gray && hs == 2 {
-            let (mut cb, mut cr) = (vec![0f32; cw * crows.len()], vec![0f32; cw * crows.len()]);
-            for (cy, (ob, or)) in crows.clone().zip(cb.chunks_mut(cw).zip(cr.chunks_mut(cw))) {
-                for cx in 0..cw {
-                    let s = |k: usize| {
-                        let mut sum = 0.0;
-                        for dy in 0..vs {
-                            for dx in 0..hs {
-                                let y = (cy * vs + dy).min(height - 1);
-                                let x = (cx * hs + dx).min(width - 1);
-                                sum += data[(y * width + x) * channels + k] as f32;
-                            }
-                        }
-                        sum / (hs * vs) as f32
-                    };
-                    let (r, g, b) = (s(0), s(1), s(2));
-                    ob[cx] = -0.168_736 * r - 0.331_264 * g + 0.5 * b;
-                    or[cx] = 0.5 * r - 0.418_688 * g - 0.081_312 * b;
-                }
-            }
-            planes.push(Plane { w: cw, h: crows.len(), data: cb });
-            planes.push(Plane { w: cw, h: crows.len(), data: cr });
-        }
-        #[cfg(test)]
-        low_memory_tests::record_planes(planes.iter().map(|p| p.data.len()).sum());
-        planes
-    };
-
-    let ql = scaled_quant(&Q_LUMA, quality);
-    let qc = scaled_quant(&Q_CHROMA, quality);
-    let (rl, rc) = (recip_table(&ql), recip_table(&qc));
-    let (mcu_w, mcu_h) = (8 * hs, 8 * vs);
-    let (mx, my) = (width.div_ceil(mcu_w), height.div_ceil(mcu_h));
-    // restart interval: whole MCU rows per band, ≤ 65535 MCUs, enough bands to keep all cores busy
-    let rows_per_band = (my / 64).clamp(1, (65_535 / mx.max(1)).max(1));
-    let num_bands = my.div_ceil(rows_per_band);
+    let l = Layout::new(width, height, channels, quality, sub);
+    let num_bands = l.num_bands;
     let bands: Vec<usize> = if low_memory { Vec::new() } else { (0..num_bands).collect() };
     // first pass: each band's quantized blocks as symbols, with their counts per table (DC
     // prediction restarts per band, as the restart markers say)
     let visit_band = |band: &usize, emit: &mut dyn FnMut(&[i16; 64], &mut i32, bool)| {
-        let (mut blk, mut q) = ([0f32; 64], [0i16; 64]);
         let mut pred = [0i32; 3];
-        let (m0, m1) = (band * rows_per_band, ((band + 1) * rows_per_band).min(my));
+        let (m0, m1) = (band * l.rows_per_band, ((band + 1) * l.rows_per_band).min(l.my));
         for mcu_y in m0..m1 {
             // Convert only the current MCU row. DC predictors still span the original band,
             // so its symbols/restart decisions are identical to whole-band conversion.
-            let planes = convert(mcu_y * mcu_h..((mcu_y + 1) * mcu_h).min(height), mcu_y * 8..((mcu_y + 1) * 8).min(ch));
-            for mcu_x in 0..mx {
-                for vy in 0..vs {
-                    for hx in 0..hs {
-                        planes[0].block(mcu_x * hs + hx, vy, &mut blk);
-                        fdct_quant(&blk, &rl, &mut q);
-                        emit(&q, &mut pred[0], false);
-                    }
-                }
-                if !gray {
-                    for (plane, pred) in planes.iter().zip(pred.iter_mut()).take(3).skip(1) {
-                        plane.block(mcu_x, 0, &mut blk);
-                        fdct_quant(&blk, &rc, &mut q);
-                        emit(&q, pred, true);
-                    }
-                }
-            }
+            l.mcu_row_blocks(mcu_y, l.mcu_row_pixels(data, mcu_y), |q, c| emit(q, &mut pred[c], c > 0));
         }
     };
     let tokenize_band = |band: &usize| -> (Vec<Token>, [Freq; 4]) {
@@ -643,50 +776,8 @@ fn encode_impl(
     #[cfg(not(feature = "parallel"))]
     let coded: Vec<Vec<u8>> = if low_memory { Vec::new() } else { tokenized.into_iter().map(|(t, _)| write_tokens(&t, &huff)).collect() };
 
-    // headers
     let mut out = Vec::with_capacity(coded.iter().map(Vec::len).sum::<usize>() + 4096);
-    out.extend_from_slice(&[0xFF, 0xD8]);
-    // JFIF APP0 first (callers may pass their own, e.g. with a print density)
-    if !app_segments.iter().any(|(m, _)| *m == 0xE0) {
-        segment(&mut out, 0xE0, &[b'J', b'F', b'I', b'F', 0, 1, 2, 0, 0, 1, 0, 1, 0, 0]);
-    }
-    for (marker, payload) in app_segments {
-        segment(&mut out, *marker, payload);
-    }
-    let dqt = |id: u8, q: &[u16; 64]| -> Vec<u8> {
-        let mut p = vec![id];
-        p.extend(ZIGZAG.iter().map(|&i| q[i] as u8));
-        p
-    };
-    segment(&mut out, 0xDB, &dqt(0, &ql));
-    if !gray {
-        segment(&mut out, 0xDB, &dqt(1, &qc));
-    }
-    let mut sof = vec![8];
-    sof.extend_from_slice(&(height as u16).to_be_bytes());
-    sof.extend_from_slice(&(width as u16).to_be_bytes());
-    if gray {
-        sof.extend_from_slice(&[1, 1, 0x11, 0]);
-    } else {
-        sof.extend_from_slice(&[3, 1, ((hs as u8) << 4) | vs as u8, 0, 2, 0x11, 1, 3, 0x11, 1]);
-    }
-    segment(&mut out, 0xC0, &sof);
-    let [(dlb, dlv), (alb, alv), (dcb, dcv), (acb, acv)] = &tables;
-    dht(&mut out, 0x00, dlb, dlv);
-    dht(&mut out, 0x10, alb, alv);
-    if !gray {
-        dht(&mut out, 0x01, dcb, dcv);
-        dht(&mut out, 0x11, acb, acv);
-    }
-    let interval = (rows_per_band * mx) as u16;
-    if num_bands > 1 {
-        segment(&mut out, 0xDD, &interval.to_be_bytes());
-    }
-    if gray {
-        segment(&mut out, 0xDA, &[1, 1, 0x00, 0, 63, 0]);
-    } else {
-        segment(&mut out, 0xDA, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
-    }
+    l.headers(&mut out, &tables, app_segments);
     if low_memory {
         let last = num_bands.saturating_sub(1);
         for i in 0..num_bands {
