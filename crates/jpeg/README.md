@@ -5,7 +5,8 @@ A clean-room JPEG decoder and 8-bit baseline encoder for the Craft apps, written
 samples and arithmetic coding. It also decodes the common sequential 8-bit files a band of rows
 at a time ([`Bands`](#decoding-in-bands)), for images too large to decode into one buffer. The
 baseline encoder writes per-image optimized Huffman tables and supports grayscale and YCbCr 4:4:4,
-4:2:2 and 4:2:0.
+4:2:2 and 4:2:0. It also takes an image's rows in order, without holding the image
+([`RowEncoder`](#encoding-from-rows)).
 
 No `unsafe`, no panics on malformed input, and it builds for `wasm32-unknown-unknown`. The required
 dependency is `thiserror`; the optional `parallel` feature adds Rayon for multi-core encoding.
@@ -120,6 +121,73 @@ let jpeg = encode_baseline(&rgb, width, height, 3, 90, ChromaSubsampling::S420, 
 Enable the `parallel` Cargo feature to encode restart-interval bands concurrently. The output is
 byte-stable across sequential and parallel execution.
 
+### Encoding from rows
+
+`RowEncoder` writes the bytes `encode_baseline` writes for the same samples and options, from rows
+given in order, without holding the image. It codes each line of MCUs once its rows are in and
+writes the Huffman symbols to a spill the caller owns (a file, or a `Vec<u8>`). `finish` makes the
+optimized tables from the symbols' counts. The `ScanWriter` that `SpilledScan::writer` returns
+writes the headers, then codes the spill, given back in pieces of any size, into any `io::Write`.
+
+```rust
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, Seek};
+use craft_jpeg::{ChromaSubsampling, RowEncoder, RowEncoderOptions};
+
+// quality 90, 4:4:4, no APP segments and one thread unless set
+let mut options = RowEncoderOptions::default();
+options.subsampling = ChromaSubsampling::S420;
+// the spill is written, then read back: open it for both
+let spill = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&spill_path)?;
+let mut encoder = RowEncoder::new(BufWriter::new(spill), width, height, 3, &options)?;
+for rows in strips {
+    // whole pixel rows, top to bottom, any number at a time
+    encoder.push_rows(&rows)?;
+}
+let (spill, scan) = encoder.finish()?;
+let mut spill = spill.into_inner()?;
+spill.rewind()?;
+let mut writer = scan.writer(BufWriter::new(File::create(&jpeg_path)?))?;
+std::io::copy(&mut BufReader::new(spill), &mut writer)?;
+// writes the end of the image: without it the JPEG is incomplete, and nothing says so
+writer.finish()?;
+```
+
+- **Memory.** Besides the spill and the output, the encoder holds, for each MCU line it codes at
+  once (8 pixel rows, 16 at 4:2:0), its colour planes, at most `24 × width + 8` floats, and its
+  symbols, up to 96 bytes for each pixel of the width rounded up to whole MCUs (far less for
+  photographs) in a vector that can have room for twice that. Between pushes it keeps the rows of
+  the MCU lines that pushes left unfinished, in a buffer no larger than the most MCU lines it has
+  coded at once. Nothing it holds grows with the image's height.
+- **Threads.** An encoder codes one MCU line at a time on the calling thread, also with the
+  `parallel` feature, which Cargo turns on for the whole build when any crate in it asks for
+  `craft-jpeg/parallel`. With the feature, `RowEncoderOptions::threads` above 1 lets it code up
+  to that many MCU lines at once on the Rayon pool each push runs in (`usize::MAX`: all of the
+  pool's threads). Memory grows with them: for an RGB image 16384 pixels wide at 4:4:4, an MCU
+  line can take up to about 5 MB, and each encoder that runs at the same time holds its own. The
+  bytes are the same at any setting.
+- **The spill** takes 4 bytes per Huffman symbol (at most 64 per 8×8 block) and 4 per restart
+  interval. That is about 6 to 8 times the size of the JPEG for photographs. At most it is 4
+  bytes for each sample of each component of the image padded to whole MCUs (8 pixels, 16 where
+  the chroma is halved), plus 4 per interval: for an RGB image whose sides are multiples of
+  16, up to 4 times its size at 4:4:4 and 2 times at 4:2:0, which noise at a high quality comes
+  close to. The padding makes it more for thin or tiny images.
+- **Call `ScanWriter::finish`.** A writer dropped without it leaves an incomplete JPEG (no end of
+  image, and up to 64 KiB of coded data unwritten) and reports no error. `RowEncoder` and
+  `ScanWriter` are `#[must_use]`.
+- **Errors.** `RowEncoder::new` refuses what `encode_baseline` refuses, with an `EncodeError`. The
+  other calls return an `io::Error`, which passes the spill's or the output's own error through:
+  - Rows that are not whole, or go past the height, are `InvalidInput`, and nothing is coded.
+    `finish` with rows missing is `InvalidInput` too. On any error `finish` uses up the encoder
+    and drops the spill with it (a file keeps what was written); give the encoder `&mut` the sink
+    to keep it whatever happens.
+  - A spill that is not the one the `SpilledScan` was made with is `InvalidData`: at once for a
+    symbol with no code or the wrong count of extra bits, or too many symbols or restart
+    intervals; at `finish` for symbols or restart intervals missing, or a spill whose hash
+    differs (another image's spill, or a changed one). The hash finds accidents, not deliberate
+    changes.
+  - After the spill or the output fails, every call fails.
+
 ## Decoding in bands
 
 `Bands` decodes a sequential Huffman-coded (SOF0, SOF1) 8-bit file whose first scan holds every
@@ -198,6 +266,19 @@ if reader.damaged() { /* warn: part of the image is missing */ }
   equal the whole-image reductions at 1/2, 1/4 and 1/8 over the same kinds of stream, and a
   reader holds no more than `Bands::reader_bytes` counts at each size.
 - `tests/conformance.rs` also decodes the Huffman-coded 8-bit test images in bands.
+- `src/encode/rows/tests.rs`: `RowEncoder` gives `encode_baseline`'s bytes for gray, 4:4:4, 4:2:2
+  and 4:2:0, at odd sizes, one row and one column, and over several restart intervals. This holds
+  whether the rows come one at a time, all at once or in mixed pushes, with one to three MCU lines
+  coded at once (changing from one push to the next), and with the spill given back in pieces of
+  1, 7 or 4096 bytes, also for a JPEG larger than the writer's 64 KiB buffer. A reduced run
+  (`CRAFT_HOSTILE_DIVISOR`) still covers every quality and DC prediction across the MCU lines of
+  an interval in every form. With the `parallel` feature, the same holds in Rayon pools of one and
+  three threads and with pushes in both; an encoder with the default options holds no more than
+  one MCU line in a pool of four threads. The tests also check that it holds no more than the MCU
+  lines it has not coded (nor room for more than its group), that a refused push changes nothing,
+  that finishing with rows missing is refused, and that after a failed write to the spill or the
+  output it gives no JPEG. A damaged spill never panics and is always an error, also another
+  image's spill with the same symbol counts and a spill with its restart intervals reordered.
 - `tests/mutation.rs`: a seeded mutation run (truncations, bit flips, byte and frame-header
   overwrites, deleted and repeated spans) over the test images and the fuzz seeds. Decoding must
   not panic and must stay within small `Limits`. The band decoder gets the same mutations, and

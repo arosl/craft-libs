@@ -662,6 +662,9 @@ pub fn encode_baseline_low_memory(
     Ok(encode_impl(data, width, height, channels, quality, sub, app_segments, true, true))
 }
 
+mod rows;
+pub use rows::{RowEncoder, RowEncoderOptions, ScanWriter, SpilledScan};
+
 fn validate_encode(data: &[u8], width: usize, height: usize, channels: usize, app_segments: &[(u8, Vec<u8>)]) -> Result<(), EncodeError> {
     let fits = width.checked_mul(height).and_then(|n| n.checked_mul(channels)).is_some_and(|n| n <= data.len());
     if !fits || !valid_frame(width, height, channels) {
